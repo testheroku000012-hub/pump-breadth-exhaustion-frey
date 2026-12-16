@@ -5,8 +5,10 @@ re-accumulated by many distinct buyers (>=10 unique buyers in the last 80
 slots, >=60% buy share of quote flow) while sell flow in the second half of
 that window has faded to <=70% of the first half, and whose price has
 reclaimed its level from 150 slots ago, is more likely to continue than a
-coin pumped by one wallet. Entries are small (0.5% of real quote reserves,
-capped 0.15 SOL); winners are pyramided on +30% steps and harvested in
+coin pumped by one wallet. Only young coins (age <= 4000 slots) whose
+average buy in the flow window is at least 0.15 SOL qualify. Entries are
+small (0.5% of real quote reserves, capped 0.15 SOL); winners are
+pyramided on +3% steps (only once up >= 1.3x) and harvested in
 tranches; losers are cut by stop / trailing / reserve-drop / stall / time
 exits. A 12% equity drawdown pauses all new risk.
 
@@ -240,10 +242,10 @@ def on_batch(state, batch):
             sell_frac = 1.0
         elif slot - track["first_slot"] >= 4000 and mult < 1.6:  # time
             sell_frac = 1.0
-        elif mult >= 2.8 and track["harvested"] < 2:  # harvest 2
+        elif mult >= 2.2 and track["harvested"] < 2:  # harvest 2
             sell_frac = 0.50
             track["harvested"] = 2
-        elif mult >= 1.6 and track["harvested"] < 1:  # harvest 1 (repeatable)
+        elif mult >= 2.0 and track["harvested"] < 1:  # harvest 1 (repeatable)
             sell_frac = 0.45
             track["harvested"] = 0
 
@@ -263,7 +265,7 @@ def on_batch(state, batch):
             continue
         if track["adds"] > 10 or holding.cost_lamports >= int(0.8 * SOL):
             continue
-        if price < track["last_add_p"] * 1.30 or mult < 0.95 or rq < int(2.1 * SOL):
+        if price < track["last_add_p"] * 1.03 or mult < 1.3 or rq < int(2.1 * SOL):
             continue
         amount = min(rq * 85 // 10_000, int(0.8 * SOL) - holding.cost_lamports, int(free * 0.5))
         amount = min(amount, state.max_buy_lamports(mint))
@@ -299,7 +301,7 @@ def on_batch(state, batch):
             if rq < 3 * SOL or rq > 80 * SOL:
                 continue
             age = slot - info["born"]
-            if age < 0 or age > 20_000 or info["trades"] < 5:
+            if age < 0 or age > 4_000 or info["trades"] < 5:
                 continue
             if info["peak_p"] <= 0:
                 continue
@@ -310,6 +312,7 @@ def on_batch(state, batch):
             # sell-pressure exhaustion (late sells fading vs early sells).
             buyers = set()
             buy_vol = 0
+            buy_count = 0
             sell_early = 0
             sell_late = 0
             mid = slot - FLOW_WINDOW // 2
@@ -318,6 +321,7 @@ def on_batch(state, batch):
                     continue
                 if signed_quote > 0:
                     buy_vol += signed_quote
+                    buy_count += 1
                     if buyer is not None:
                         buyers.add(buyer)
                 elif signed_quote < 0:
@@ -327,6 +331,9 @@ def on_batch(state, batch):
                         sell_late += -signed_quote
             sell_vol = sell_early + sell_late
             if len(buyers) < 10:
+                continue
+            # Average buy size in the window must be >= 0.15 SOL.
+            if buy_count <= 0 or buy_vol < buy_count * 150_000_000:
                 continue
             if buy_vol + sell_vol <= 0 or buy_vol / (buy_vol + sell_vol) < 0.6:
                 continue
