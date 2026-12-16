@@ -3,14 +3,16 @@
 Idea: a bonding-curve coin that has dipped 8-45% from its peak but is being
 re-accumulated by many distinct buyers (>=10 unique buyers in the last 80
 slots, >=60% buy share of quote flow) while sell flow in the second half of
-that window has faded to <=70% of the first half, and whose price has
-reclaimed its level from 150 slots ago, is more likely to continue than a
-coin pumped by one wallet. Only young coins (age <= 4000 slots) whose
-average buy in the flow window is at least 0.15 SOL qualify. Entries are
-small (0.5% of real quote reserves, capped 0.15 SOL); winners are
-pyramided on +3% steps (only once up >= 1.3x) and harvested in
-tranches; losers are cut by stop / trailing / reserve-drop / stall / time
-exits. A 12% equity drawdown pauses all new risk.
+that window has faded to <=100% of the first half, and whose price has
+reclaimed its level from 60 slots ago, is more likely to continue than a
+coin pumped by one wallet. Only young coins (age <= 4000 slots) with at
+least 15 trades qualify. Entries are small (0.5% of real quote reserves,
+capped 0.15 SOL); positions are pyramided on +30% steps (only once up
+>= 0.95x, 1% of reserves per add, capped 1.0 SOL total cost) and
+harvested in tranches (45% at 1.6x repeatable, 50% at 2.8x); losers are
+cut by stop / trailing (22% give-back after a 1.35x peak) / reserve-drop /
+stall / time (900 slots below 1.6x) exits. A 35% equity drawdown pauses
+all new risk, and a 600-slot cooldown follows a full close.
 
 Deterministic: no clock, environment, or randomness is read. Dicts are
 iterated in insertion order and entry candidates are sorted with a mint
@@ -29,7 +31,7 @@ SOL = makefun_bot.LAMPORTS_PER_SOL
 MAX_SLIPPAGE_BPS = 10_000
 MIN_BUY = SOL // 100  # 0.01 SOL
 ORDER_COOLDOWN = 4  # slots between orders on the same mint
-REENTRY_COOLDOWN = 1200  # slots after a position fully closes
+REENTRY_COOLDOWN = 600  # slots after a position fully closes
 MAX_COMMITTED = 5
 MAX_ENTRIES_PER_MINT = 2
 FLOW_WINDOW = 80  # slots
@@ -136,7 +138,12 @@ def _ingest_events(batch):
             info = mints[mint]
             info["trades"] += 1
             is_buy, quote, user = _trade_fields(event)
-            info["flow"].append((slot, quote if is_buy else -quote, user if is_buy else None))
+            flow = info["flow"]
+            flow.append((slot, quote if is_buy else -quote, user if is_buy else None))
+            # Keep the deque bounded to the flow window; the entry scan
+            # still applies its own > slot - FLOW_WINDOW filter.
+            while flow and flow[0][0] < slot - FLOW_WINDOW:
+                flow.popleft()
             price = _price(int(event["virtual_quote_reserves"]), int(event["virtual_token_reserves"]))
             _observe(mint, slot, price, int(event["real_quote_reserves"]))
     return touched
@@ -186,7 +193,7 @@ def on_batch(state, batch):
         equity += holding.token_amount * price * 0.9875
     if equity > equity_peak:
         equity_peak = equity
-    dd_pause = equity_peak > 0 and equity < equity_peak * (1 - 0.12)
+    dd_pause = equity_peak > 0 and equity < equity_peak * (1 - 0.35)
 
     def place(order):
         nonlocal free
@@ -234,18 +241,18 @@ def on_batch(state, batch):
         sell_frac = None
         if mult <= 0.78:  # stop
             sell_frac = 1.0
-        elif track["peak_p"] / avg >= 1.35 and price <= track["peak_p"] * 0.80:  # trail
+        elif track["peak_p"] / avg >= 1.35 and price <= track["peak_p"] * 0.78:  # trail
             sell_frac = 1.0
         elif info["peak_rq"] > 0 and rq <= info["peak_rq"] * 0.60 and mult < 1.1:  # reserve drop
             sell_frac = 1.0
         elif slot - info["peak_rq_slot"] >= 300 and mult < 1.6:  # stall
             sell_frac = 1.0
-        elif slot - track["first_slot"] >= 4000 and mult < 1.6:  # time
+        elif slot - track["first_slot"] >= 900 and mult < 1.6:  # time
             sell_frac = 1.0
-        elif mult >= 2.2 and track["harvested"] < 2:  # harvest 2
+        elif mult >= 2.8 and track["harvested"] < 2:  # harvest 2
             sell_frac = 0.50
             track["harvested"] = 2
-        elif mult >= 2.0 and track["harvested"] < 1:  # harvest 1 (repeatable)
+        elif mult >= 1.6 and track["harvested"] < 1:  # harvest 1 (repeatable)
             sell_frac = 0.45
             track["harvested"] = 0
 
@@ -263,11 +270,11 @@ def on_batch(state, batch):
         # Pyramid add: only into strength, never during a drawdown pause.
         if dd_pause:
             continue
-        if track["adds"] > 10 or holding.cost_lamports >= int(0.8 * SOL):
+        if track["adds"] > 10 or holding.cost_lamports >= int(1.0 * SOL):
             continue
-        if price < track["last_add_p"] * 1.03 or mult < 1.3 or rq < int(2.1 * SOL):
+        if price < track["last_add_p"] * 1.30 or mult < 0.95 or rq < int(2.1 * SOL):
             continue
-        amount = min(rq * 85 // 10_000, int(0.8 * SOL) - holding.cost_lamports, int(free * 0.5))
+        amount = min(rq // 100, int(1.0 * SOL) - holding.cost_lamports, int(free * 0.5))
         amount = min(amount, state.max_buy_lamports(mint))
         if amount < MIN_BUY or free < amount + tx:
             continue
@@ -301,7 +308,7 @@ def on_batch(state, batch):
             if rq < 3 * SOL or rq > 80 * SOL:
                 continue
             age = slot - info["born"]
-            if age < 0 or age > 4_000 or info["trades"] < 5:
+            if age < 0 or age > 4_000 or info["trades"] < 15:
                 continue
             if info["peak_p"] <= 0:
                 continue
@@ -312,7 +319,6 @@ def on_batch(state, batch):
             # sell-pressure exhaustion (late sells fading vs early sells).
             buyers = set()
             buy_vol = 0
-            buy_count = 0
             sell_early = 0
             sell_late = 0
             mid = slot - FLOW_WINDOW // 2
@@ -321,7 +327,6 @@ def on_batch(state, batch):
                     continue
                 if signed_quote > 0:
                     buy_vol += signed_quote
-                    buy_count += 1
                     if buyer is not None:
                         buyers.add(buyer)
                 elif signed_quote < 0:
@@ -332,17 +337,14 @@ def on_batch(state, batch):
             sell_vol = sell_early + sell_late
             if len(buyers) < 10:
                 continue
-            # Average buy size in the window must be >= 0.15 SOL.
-            if buy_count <= 0 or buy_vol < buy_count * 150_000_000:
-                continue
             if buy_vol + sell_vol <= 0 or buy_vol / (buy_vol + sell_vol) < 0.6:
                 continue
-            if sell_early > 0 and sell_late > sell_early * 0.7:
+            if sell_early > 0 and sell_late > sell_early * 1.0:
                 continue
-            # Reclaim: price back at or above its level 150 slots ago.
+            # Reclaim: price back at or above its level 60 slots ago.
             old_price = None
             for hist_slot, hist_price, _hist_rq in info["hist"]:
-                if hist_slot <= slot - 150:
+                if hist_slot <= slot - 60:
                     old_price = hist_price
                 else:
                     break
